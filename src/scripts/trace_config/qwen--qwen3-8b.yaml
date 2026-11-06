@@ -6,7 +6,7 @@ sampling_params:
   repetition_penalty: 1.1
 
 vllm_kwargs:
-  pipeline_parallel_size: 8
+  pipeline_parallel_size: 4
   gpu_memory_utilization: 0.9
   enable_prefix_caching: true
   enforce_eager: true

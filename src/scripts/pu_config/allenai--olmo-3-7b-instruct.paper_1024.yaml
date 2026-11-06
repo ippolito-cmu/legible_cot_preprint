@@ -1,0 +1,19 @@
+# OLMo-3-7B PU config used for the paper's OLMo results (max_tokens 1024).
+sampling_params:
+  max_tokens: 1024   # matches the paper's OLMo PU runs
+  temperature: 0.0
+  repetition_penalty: 1.1
+
+vllm_kwargs:
+  tensor_parallel_size: 1
+  pipeline_parallel_size: 1
+  max_model_len: 32768
+  gpu_memory_utilization: 0.90
+  enable_prefix_caching: true      # PU prompts share long prefixes
+  enforce_eager: false
+  enable_chunked_prefill: true
+  disable_custom_all_reduce: false
+  max_num_seqs: 2048
+  max_num_batched_tokens: 32768
+  dtype: bfloat16
+  trust_remote_code: true          # Required for OLMo-3

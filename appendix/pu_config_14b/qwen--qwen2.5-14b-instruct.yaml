@@ -1,0 +1,16 @@
+sampling_params:
+  max_tokens: 1024
+  temperature: 0.0
+  repetition_penalty: 1.1
+
+vllm_kwargs:
+  tensor_parallel_size: 1
+  pipeline_parallel_size: 1
+  gpu_memory_utilization: 0.95
+  enable_prefix_caching: true
+  enforce_eager: false
+  enable_chunked_prefill: true
+  max_num_seqs: 128
+  max_model_len: 16384
+  max_num_batched_tokens: 16384
+  dtype: bfloat16

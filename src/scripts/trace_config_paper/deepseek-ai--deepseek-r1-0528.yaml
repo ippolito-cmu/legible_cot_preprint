@@ -1,0 +1,21 @@
+# deepseek-ai--deepseek-r1-0528.yaml: sampling parameters used for deepseek-ai/deepseek-r1-0528 in the paper (MATH at top level; GPQA/LSAT under dataset_overrides).
+# vllm_kwargs is the hardware layout from src/scripts/trace_config/ (override with --vllm_override).
+# Served through an API in the paper (see src/api_generation/); values are the request parameters.
+sampling_params:
+  temperature: 0.6
+  max_tokens: 8192
+  top_p: 0.95
+  top_k: 40
+  repetition_penalty: 1.1
+dataset_overrides:
+  gpqa:
+    sampling_params:
+      temperature: 0.2
+      max_tokens: 8192
+      top_p: 0.95
+      top_k: 50
+      repetition_penalty: 1.1
+  lsat:
+    sampling_params:
+      max_tokens: 8192
+      temperature: 0.6

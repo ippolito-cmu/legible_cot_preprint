@@ -12,6 +12,6 @@ vllm_kwargs:
   enable_chunked_prefill: true
   disable_custom_all_reduce: false
   max_num_seqs: 512  
-  max_model_len: 32768
-  max_num_batched_tokens: 32768 
+  max_model_len: 40960
+  max_num_batched_tokens: 40960
   dtype: bfloat16

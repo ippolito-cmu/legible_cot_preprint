@@ -1,0 +1,17 @@
+# pipeline outputs, data, regenerated tables, logs (never committed)
+/outputs/
+math_consolidated_test/
+regenerated/
+data/
+logs/
+file_logs/
+payloads/
+__pycache__/
+*.pyc
+*.db
+*.pkl
+*.parquet
+*.log
+.venv*/
+.env
+.*.env

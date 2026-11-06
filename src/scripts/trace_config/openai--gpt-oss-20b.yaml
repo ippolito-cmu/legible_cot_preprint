@@ -7,7 +7,7 @@ sampling_params:
 
 
 vllm_kwargs:
-  tensor_parallel_size: 8
+  tensor_parallel_size: 4
   pipeline_parallel_size: 1
   gpu_memory_utilization: 0.9
   enable_prefix_caching: true

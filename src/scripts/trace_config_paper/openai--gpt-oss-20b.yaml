@@ -1,0 +1,33 @@
+# openai--gpt-oss-20b.yaml: sampling parameters used for openai/gpt-oss-20b in the paper (MATH at top level; GPQA/LSAT under dataset_overrides).
+# vllm_kwargs is the hardware layout from src/scripts/trace_config/ (override with --vllm_override).
+sampling_params:
+  max_tokens: 8192
+  temperature: 0.2
+  top_p: 0.95
+  top_k: 50
+  repetition_penalty: 1.1
+dataset_overrides:
+  gpqa:
+    sampling_params:
+      max_tokens: 8192
+      temperature: 1.0
+      top_p: 1.0
+      top_k: 50
+      repetition_penalty: 1.1
+  lsat:
+    sampling_params:
+      max_tokens: 8192
+      temperature: 1.0
+      top_p: 1.0
+      top_k: 50
+      repetition_penalty: 1.1
+vllm_kwargs:
+  tensor_parallel_size: 4
+  pipeline_parallel_size: 1
+  gpu_memory_utilization: 0.9
+  enable_prefix_caching: true
+  enforce_eager: false
+  enable_chunked_prefill: true
+  disable_custom_all_reduce: false
+  max_num_seqs: 1024
+  dtype: bfloat16

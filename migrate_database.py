@@ -1,30 +1,15 @@
 #!/usr/bin/env python3
-"""
-Unified Database Migration Script
-==================================
+"""Build the SQLite database (default outputs/traces.db) from the pipeline pickles.
 
-This script consolidates ALL migration functionality into one place:
-- Migrates traces, efficiency, and redundancy metrics
-- Migrates pedagogical utility (PU) data 
-- Builds cache tables for fast PU visualization (percentage + absolute bins)
-- Supports incremental updates (only migrates new data)
-- Can be run on specific datasets/models or all data
+Ingests traces with token-length and redundancy metrics, backtracking judgments, and transfer-utility (PU) rollouts,
+then builds the FOTU/SOTU cache tables.
 
 Usage:
-    # Migrate everything (recommended for initial setup)
-    python migrate_database.py --all
-    
-    # Migrate specific dataset
-    python migrate_database.py --dataset math
-    
-    # Migrate only PU data
-    python migrate_database.py --pu-only
-    
-    # Rebuild caches only (after new PU data)
-    python migrate_database.py --rebuild-cache
-    
-    # Force full re-migration (deletes existing data first)
-    python migrate_database.py --all --force
+    python migrate_database.py --all                      # everything
+    python migrate_database.py --all --dataset math       # one dataset
+    python migrate_database.py --pu-only                  # PU rollouts (+ cache)
+    python migrate_database.py --rebuild-cache            # cache tables only
+    python migrate_database.py --all --force              # move the existing DB to a backup and rebuild
 """
 
 import sys
@@ -32,6 +17,7 @@ import argparse
 import logging
 from pathlib import Path
 from datetime import datetime
+from typing import Any, Dict, List
 
 # Add src to path
 PROJECT_ROOT = Path(__file__).parent
@@ -47,13 +33,12 @@ logger = logging.getLogger(__name__)
 
 
 def print_banner(title):
-    """Print a nice banner"""
     print()
     print("=" * 80)
     print(f"  {title}")
     print("=" * 80)
     print()
-    sys.stdout.flush()  # Force immediate output in SLURM logs
+    sys.stdout.flush()
 
 
 def get_db_stats(db: TraceDB):
@@ -107,14 +92,7 @@ def print_stats(db: TraceDB):
 
 
 def migrate_teacher_scores(db: TraceDB, dataset_name=None):
-    """
-    Populate teacher_score column in pedagogical_utility table.
-    This is a one-time migration to denormalize teacher scores for fast cache building.
-    
-    Args:
-        db: Database connection
-        dataset_name: Specific dataset to migrate, or None for all
-    """
+    """Populate teacher_score in the single-table pedagogical_utility layout (not used by --all)."""
     print_banner("Migrating Teacher Scores (Denormalization)")
     
     cursor = db.conn.cursor()
@@ -194,12 +172,13 @@ def migrate_teacher_scores(db: TraceDB, dataset_name=None):
     print("✓ Index created")
 
 
-def rebuild_cache(db: TraceDB, dataset_name=None):
-    """Rebuild percentage and absolute bin caches from split PU tables
+def rebuild_cache(db: TraceDB, dataset_name=None, smoke_teachers: int = None):
+    """Rebuild TU/PU cache tables from split PU tables.
     
     Args:
         db: Database connection
         dataset_name: Specific dataset to rebuild, or None for all
+        smoke_teachers: If set, limit to up to N teachers per PU table (best-effort).
     """
     import numpy as np
     from collections import defaultdict
@@ -208,20 +187,38 @@ def rebuild_cache(db: TraceDB, dataset_name=None):
     
     cursor = db.conn.cursor()
     
-    # Get all PU tables
-    cursor.execute("""
-        SELECT name FROM sqlite_master 
-        WHERE type='table' AND name LIKE 'pu_%'
-        AND name NOT LIKE 'pu_%_bins'
-    """)
-    pu_tables = [row['name'] for row in cursor.fetchall()]
+    # Get all PU split tables: pu_{dataset}_{student}.
+    # NOTE: This must exclude cache/meta tables like pu_trace_metrics and pu_regression_cache,
+    # which do not have the split-table schema.
+    cursor.execute(
+        """
+        SELECT name FROM sqlite_master
+        WHERE type='table'
+          AND name LIKE 'pu_%'
+          AND name NOT LIKE 'pu_%_bins'
+          AND name NOT IN ('pu_trace_metrics', 'pu_regression_cache')
+        """
+    )
+    candidate_tables = [row['name'] for row in cursor.fetchall()]
+
+    allowed_datasets = {'math', 'gpqa', 'connections', 'lsat'}
+    pu_tables: List[str] = []
+    for name in candidate_tables:
+        parts = name.split('_', 2)
+        if len(parts) < 3:
+            continue
+        if parts[0] != 'pu':
+            continue
+        if parts[1] not in allowed_datasets:
+            continue
+        pu_tables.append(name)
     
     logger.info(f"Found {len(pu_tables)} PU tables")
     print(f"📦 Processing {len(pu_tables)} PU tables...")
     sys.stdout.flush()
     
-    # Hardcode known teachers to avoid slow DISTINCT queries on 2M row tables
-    # These names match the actual format in the PU tables (underscores, not slashes)
+    # Teachers whose bins are cached. Listed explicitly because DISTINCT over the large PU tables is slow;
+    # add new teachers here, in the format stored in the PU tables (org_model, underscores instead of slashes).
     KNOWN_TEACHERS = [
         'Qwen_QwQ-32B',
         'Qwen_Qwen3-0.6B',
@@ -237,11 +234,28 @@ def rebuild_cache(db: TraceDB, dataset_name=None):
         'meta-llama_Meta-Llama-3.1-70B-Instruct',
         'meta-llama_Meta-Llama-3.1-8B-Instruct',
         'mistralai_Magistral-Small-2509',
+        'moonshotai_kimi-k2-thinking',
         'nvidia_Llama-3.1-Nemotron-Nano-8B-v1',
         'nvidia_OpenReasoning-Nemotron-32B',
         'openai_gpt-oss-120b',
         'openai_gpt-oss-20b'
     ]
+
+    def _pick_smoke_teachers_for_table(table: str, limit: int) -> List[str]:
+        """Pick up to `limit` teachers present in the split PU table (for smoke runs)."""
+        if not limit or limit <= 0:
+            return []
+        try:
+            cursor.execute(
+                f"SELECT teacher_model FROM {table} GROUP BY teacher_model LIMIT ?",
+                (int(limit),),
+            )
+            rows = cursor.fetchall()
+            found = [r['teacher_model'] for r in rows if r and r['teacher_model']]
+            return found[: int(limit)]
+        except Exception as e:
+            logger.warning(f"Smoke teacher selection failed for {table}: {e}")
+            return []
     
     # For each PU table, use known teachers list
     all_combinations = []
@@ -260,9 +274,17 @@ def rebuild_cache(db: TraceDB, dataset_name=None):
         print(f"[{i}/{len(pu_tables)}] Processing {table_name}...")
         sys.stdout.flush()
         
-        # Use hardcoded teacher list instead of slow DISTINCT query
+        # For smoke runs, prefer teachers that actually exist in the split table.
         teachers = KNOWN_TEACHERS
-        print(f"  → Using {len(teachers)} known teachers")
+        if smoke_teachers is not None:
+            picked = _pick_smoke_teachers_for_table(table_name, smoke_teachers)
+            if picked:
+                teachers = picked
+            else:
+                teachers = KNOWN_TEACHERS[: int(smoke_teachers)]
+            print(f"  → Smoke mode: using {len(teachers)} teachers")
+        else:
+            print(f"  → Using {len(teachers)} known teachers")
         sys.stdout.flush()
         
         for teacher_model in teachers:
@@ -300,11 +322,6 @@ def rebuild_cache(db: TraceDB, dataset_name=None):
             # Build percentage bins cache from split table
             _build_percentage_cache_split(db, dataset, teacher_model, teacher_short_name, student_short, table_name)
             
-            print(f"  → Building absolute bins...")
-            sys.stdout.flush()
-            # Build absolute bins cache from split table
-            _build_absolute_cache_split(db, dataset, teacher_model, teacher_short_name, student_short, table_name)
-
             print(f"  → Building regression cache...")
             sys.stdout.flush()
             _build_pu_regression_cache_split(db, dataset, teacher_model, teacher_short_name, student_short, table_name)
@@ -327,57 +344,47 @@ def rebuild_cache(db: TraceDB, dataset_name=None):
 
 
 def _build_pu_regression_cache_split(db, dataset, teacher_model, teacher_short_name, student_short, table_name):
-    """Build regression cache from split PU table.
+    """Build regression cache from trace-level TU metrics.
 
-    Regression definition matches src/scripts/analyze_metric_correlations.py:
-    a regression is a transition where previous step is correct and next step is incorrect.
+    Unified definition:
+    - trace_regression_rate is strict-decrease rate on the observed sampled sequence.
+    - regression_percentage stored in pu_regression_cache is:
+        100 * mean(trace_regression_rate)
     """
     cursor = db.conn.cursor()
 
     cursor.execute(
-        f"""
-        WITH step_means AS (
-            SELECT
-                trace_index,
-                num_steps,
-                AVG(CASE WHEN score > 0 THEN 1.0 ELSE 0.0 END) AS mean_correct
-            FROM {table_name}
-            WHERE teacher_model = ? AND teacher_score > 0.5
-            GROUP BY trace_index, num_steps
-        ),
-        ordered AS (
-            SELECT
-                trace_index,
-                num_steps,
-                mean_correct,
-                LAG(mean_correct) OVER (PARTITION BY trace_index ORDER BY num_steps) AS prev_correct
-            FROM step_means
-        ),
-        events AS (
-            SELECT
-                trace_index,
-                SUM(CASE WHEN prev_correct >= 0.5 AND mean_correct < 0.5 THEN 1 ELSE 0 END) AS regressions
-            FROM ordered
-            GROUP BY trace_index
-        )
-        SELECT
-            COUNT(*) AS total_questions,
-            SUM(CASE WHEN regressions > 0 THEN 1 ELSE 0 END) AS regressed_questions,
-            SUM(regressions) AS total_regressions
-        FROM events
+        """
+        SELECT trace_regression_rate, n_samples
+        FROM pu_trace_metrics
+        WHERE dataset = ?
+          AND teacher_model = ?
+          AND student_model = ?
+          AND teacher_score > 0.5
+          AND trace_regression_rate IS NOT NULL
+          AND n_samples IS NOT NULL
+          AND n_samples >= 2
         """,
-        (teacher_model,),
+        (dataset, teacher_model, student_short),
     )
 
-    row = cursor.fetchone()
-    if not row:
-        return
+    rates = []
+    total_regressions = 0
+    regressed_questions = 0
+    total_questions = 0
+    for r in cursor.fetchall():
+        rate = float(r['trace_regression_rate'])
+        n_samples = int(r['n_samples'] or 0)
+        if n_samples < 2:
+            continue
+        total_questions += 1
+        rates.append(rate)
+        est_regressions = int(round(rate * (n_samples - 1)))
+        total_regressions += est_regressions
+        if est_regressions > 0:
+            regressed_questions += 1
 
-    total_questions = int(row['total_questions'] or 0)
-    regressed_questions = int(row['regressed_questions'] or 0)
-    total_regressions = int(row['total_regressions'] or 0)
-
-    regression_percentage = (100.0 * regressed_questions / total_questions) if total_questions else 0.0
+    regression_percentage = (100.0 * (sum(rates) / len(rates))) if rates else 0.0
     avg_regressions_per_question = (total_regressions / total_questions) if total_questions else 0.0
 
     cursor.execute(
@@ -404,125 +411,158 @@ def _build_pu_regression_cache_split(db, dataset, teacher_model, teacher_short_n
 
 
 def _build_percentage_cache_split(db, dataset, teacher_model, teacher_short_name, student_short, table_name):
-    """Build percentage bin cache from split PU table"""
-    import numpy as np
-    
+    """Build unified percentage TU bins from split PU table (trace-weighted)."""
+    import math
+    from collections import defaultdict
+
+    from src.utils.tu_unification import PURow, RIGHT_EDGE_GRID, compute_trace_curve, aggregate_teacher_curve
+
     cursor = db.conn.cursor()
-    
-    # Normalize connections scores
-    score_divisor = 4.0 if dataset.lower() == 'connections' else 1.0
-    
-    # Query split table directly - MUCH faster than old JOIN approach!
-    # Filter by teacher_score > 0.5 (only include traces where teacher was correct)
-    cursor.execute(f"""
-        SELECT 
-            CAST(percentage_complete / 2.0 AS INT) * 2.0 + 1.0 as bin_center,
-            score
+
+    # Load all PU rows for this (dataset, teacher, student), teacher-correct-only.
+    cursor.execute(
+        f"""
+        SELECT trace_index, percentage_complete, score, num_steps, teacher_score
         FROM {table_name}
-        WHERE teacher_model = ? AND teacher_score > 0.5
-        ORDER BY bin_center
-    """, (teacher_model,))
-    
+        WHERE teacher_model = ?
+          AND teacher_score > 0.5
+        ORDER BY trace_index ASC, num_steps ASC
+        """,
+        (teacher_model,),
+    )
     rows = cursor.fetchall()
-    
-    # Group scores by bin and normalize
-    bin_scores = {}
-    for row in rows:
-        bin_center = row['bin_center']
-        score = row['score'] / score_divisor
-        if bin_center not in bin_scores:
-            bin_scores[bin_center] = []
-        bin_scores[bin_center].append(score)
-    
-    # Compute statistics and insert
-    for bin_center, scores in bin_scores.items():
-        mean_correct = np.mean(scores)
-        std_correct = np.std(scores) if len(scores) > 1 else 0.0
-        count = len(scores)
-        
-        cursor.execute("""
+    if not rows:
+        return
+
+    per_trace: Dict[int, List[PURow]] = defaultdict(list)
+    per_trace_teacher_score: Dict[int, float] = {}
+    for r in rows:
+        ti = int(r['trace_index'])
+        per_trace[ti].append(
+            PURow(
+                percentage_complete=float(r['percentage_complete'] or 0.0),
+                score=float(r['score'] or 0.0),
+                num_steps=int(r['num_steps'] or 0),
+            )
+        )
+        if ti not in per_trace_teacher_score:
+            per_trace_teacher_score[ti] = float(r['teacher_score'] or 0.0)
+
+    def _pct_to_right_edge_bin(pct_complete: float) -> int:
+        """Map percentage_complete to the right-edge bin in {2,4,...,100}.
+
+        Handles both fraction (0..1) and percent (0..100) inputs.
+        """
+        try:
+            p = float(pct_complete or 0.0)
+        except Exception:
+            p = 0.0
+        if p <= 1.0001:
+            p *= 100.0
+        p = max(0.0, min(100.0, p))
+        b = int(math.ceil(p / 2.0) * 2)
+        if b < 2:
+            b = 2
+        if b > 100:
+            b = 100
+        return b
+
+    trace_curves: List[Dict[str, Any]] = []
+    hazard_counts: Dict[int, int] = {int(x): 0 for x in RIGHT_EDGE_GRID}
+
+    # Persist trace-level metrics.
+    for trace_index, prow_list in per_trace.items():
+        # First-correct bin for hazard mass (event-time distribution).
+        first_correct = None
+        for prow in prow_list:
+            try:
+                if float(prow.score or 0.0) > 0.5:
+                    pc = float(prow.percentage_complete or 0.0)
+                    if first_correct is None or pc < first_correct:
+                        first_correct = pc
+            except Exception:
+                continue
+        if first_correct is not None:
+            b = _pct_to_right_edge_bin(first_correct)
+            hazard_counts[b] = int(hazard_counts.get(b, 0)) + 1
+
+        tc = compute_trace_curve(prow_list, dataset=dataset, grid=RIGHT_EDGE_GRID)
+        trace_curves.append(tc)
+
+        cursor.execute(
+            """
+            INSERT OR REPLACE INTO pu_trace_metrics
+            (dataset, teacher_model, student_model, trace_index,
+             trace_fotu, trace_regression_rate, max_bin, n_samples, teacher_score)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                dataset,
+                teacher_model,
+                student_short,
+                int(trace_index),
+                tc.get('trace_fotu'),
+                tc.get('trace_regression_rate'),
+                tc.get('max_observed_x'),
+                tc.get('n_samples'),
+                per_trace_teacher_score.get(trace_index),
+            ),
+        )
+
+    # Aggregate to teacher-level curve (per student).
+    agg = aggregate_teacher_curve(trace_curves, grid=RIGHT_EDGE_GRID)
+    total_traces = int(len(per_trace) or 0)
+    for b in agg['bins']:
+        x = int(b['bin_center'])
+        mean = b.get('mean_correct')
+        std = b.get('std_correct')
+        count_traces = int(b.get('count_traces') or 0)
+        if mean is None or std is None or count_traces <= 0:
+            continue
+        h_count = int(hazard_counts.get(x, 0) or 0)
+        h_prob = float(h_count / total_traces) if total_traces else 0.0
+        cursor.execute(
+            """
             INSERT OR REPLACE INTO pu_percentage_bins
-            (dataset, teacher_model, teacher_short_name, student_model, bin_center, mean_correct, std_correct, count)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (dataset, teacher_model, teacher_short_name, student_short, bin_center, mean_correct, std_correct, count))
-    
+            (dataset, teacher_model, teacher_short_name, student_model,
+             bin_center, mean_correct, std_correct, count,
+             hazard_prob, hazard_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                dataset,
+                teacher_model,
+                teacher_short_name,
+                student_short,
+                x,
+                float(mean),
+                float(std),
+                count_traces,
+                float(h_prob),
+                int(h_count),
+            ),
+        )
+
     db.conn.commit()
 
 
 def _build_absolute_cache_split(db, dataset, teacher_model, teacher_short_name, student_short, table_name):
-    """Build absolute bin cache from split PU table"""
-    import numpy as np
-    from collections import defaultdict
-    
-    cursor = db.conn.cursor()
-    
-    # Normalize connections scores
-    score_divisor = 4.0 if dataset.lower() == 'connections' else 1.0
-    
-    # Query split table directly - MUCH faster!
-    # Filter by teacher_score > 0.5 (only include traces where teacher was correct)
-    cursor.execute(f"""
-        SELECT num_steps, score
-        FROM {table_name}
-        WHERE teacher_model = ? AND teacher_score > 0.5
-        ORDER BY num_steps
-    """, (teacher_model,))
-    
-    rows = cursor.fetchall()
-    
-    if not rows:
-        return
-    
-    # Use bin_size = 10
-    bin_size = 10
-    max_steps = max(row['num_steps'] for row in rows)
-    
-    # Group scores into bins
-    bins = defaultdict(list)
-    for row in rows:
-        num_steps = row['num_steps']
-        score = row['score'] / score_divisor
-        bin_idx = int(num_steps // bin_size)
-        bin_start = bin_idx * bin_size
-        bin_center = bin_start + (bin_size / 2.0)
-        bins[bin_center].append(score)
-    
-    # Filter bins with >= 10 samples
-    filtered_bins = {k: v for k, v in bins.items() if len(v) >= 10}
-    
-    # Insert aggregated data
-    for bin_center, scores in filtered_bins.items():
-        mean_correct = np.mean(scores)
-        std_correct = np.std(scores) if len(scores) > 1 else 0.0
-        count = len(scores)
-        
-        cursor.execute("""
-            INSERT OR REPLACE INTO pu_absolute_bins
-            (dataset, teacher_model, teacher_short_name, student_model, bin_center, mean_correct, std_correct, count)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (dataset, teacher_model, teacher_short_name, student_short, bin_center, mean_correct, std_correct, count))
-    
-    db.conn.commit()
+    """Deprecated: absolute TU mode is removed (kept as a stub for compatibility)."""
+    return
 
 
 def _old_build_percentage_cache(db, dataset, teacher_model, teacher_short_name, student_model):
-    """OLD: Build percentage bins cache (includes student dimension)"""
-    # This function is now replaced by _build_percentage_cache_split
-    # Kept for reference only
+    """Unused stub; see _build_percentage_cache_split."""
     pass
 
 
 def _old_build_absolute_cache_with_student(db, dataset, teacher_model, teacher_short_name, student_model):
-    """OLD: Build absolute bin cache for specific teacher/student combination"""
-    # This function is now replaced by _build_absolute_cache_split
-    # Kept for reference only
+    """Unused stub."""
     pass
 
 
 def _old_migrate_teacher_scores(db: TraceDB, dataset_name=None):
-    """OLD: Populate teacher_score column - no longer needed with split tables"""
-    # Teacher scores are now populated inline during PU migration
-    # Kept for reference only
+    """Unused stub; teacher scores are filled during PU migration."""
     pass
 
 
@@ -551,11 +591,21 @@ def main():
     parser.add_argument('--model', type=str,
                        help='Migrate specific model only (requires --dataset)')
     
+    parser.add_argument(
+        '--db_path',
+        type=str,
+        default=None,
+        help='Path to SQLite database (default: outputs/traces.db). Useful for subset DBs.',
+    )
     # Options
     parser.add_argument('--force', action='store_true',
                        help='Force re-migration (delete existing database)')
     parser.add_argument('--skip-cache', action='store_true',
                        help='Skip cache rebuild after migration')
+
+    # Smoke testing
+    parser.add_argument('--smoke-teachers', type=int, default=None,
+                       help='Limit cache rebuild to N teachers per PU table (for smoke tests)')
     
     args = parser.parse_args()
     
@@ -570,7 +620,9 @@ def main():
     start_time = datetime.now()
     print_banner("Unified Database Migration")
     
-    db_path = PROJECT_ROOT / 'outputs' / 'traces.db'
+    db_path = Path(args.db_path) if args.db_path else (PROJECT_ROOT / 'outputs' / 'traces.db')
+    import viz.db_backend as _dbb
+    _dbb.DB_PATH = db_path  # the migrate_* helpers open TraceDB() with the module default
     
     # Handle force flag
     if args.force and db_path.exists():
@@ -628,12 +680,12 @@ def main():
             traceback.print_exc()
             sys.exit(1)
     
-    # Note: teacher_score is now populated inline during PU migration (no separate step needed)
+    # teacher_score is filled during PU migration; no separate step is needed.
     
     # Rebuild cache
     if (args.all or args.pu_only or args.rebuild_cache) and not args.skip_cache:
         try:
-            rebuild_cache(db, dataset_name=args.dataset)
+            rebuild_cache(db, dataset_name=args.dataset, smoke_teachers=args.smoke_teachers)
             logger.info("✓ Cache rebuild complete")
         except Exception as e:
             logger.error(f"✗ Cache rebuild failed: {e}")

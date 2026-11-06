@@ -1,3 +1,11 @@
+"""Annotate backtracking steps in reasoning traces with Gemini 2.5 Flash via the Gemini Batch API.
+
+Submits batch jobs for traces not yet annotated, collects finished batches (resubmitting
+unparseable outputs), and summarizes / plots backtracking counts per model. Run from the repo root
+after `source .venv/bin/activate`; requires GEMINI_API_KEY.
+
+Usage: python -m src.scripts.analyze_backtracking --dataset math --model <model> [--check-batches | --plot-only | --estimate-cost]
+"""
 import json
 import os
 import pickle
@@ -24,40 +32,45 @@ import seaborn as sns
 import scipy.stats as stats
 import numpy as np
 import re
+
+# Must be set before importing google.genai.
 os.environ['GRPC_VERBOSITY'] = 'NONE'
 os.environ['GRPC_TRACE'] = ''
 os.environ['GOOGLE_CLOUD_DISABLE_GRPC_FOR_REST'] = 'true'
+
 from google import genai
 from google.genai import types
+
 import logging
 logging.getLogger('google').setLevel(logging.ERROR)
 logging.getLogger('urllib3').setLevel(logging.ERROR)
 logging.getLogger("httpx").setLevel(logging.ERROR)
 import sys
+
 from src.utils.prompts import system_instruction_backtracking
+
+
+# Gemini 2.5 Flash batch token prices (USD per 1M tokens). Cost estimates cover tokens only.
 _BATCH_PRICE_INPUT_PER_1M_TOKENS_USD = 0.30
 _BATCH_PRICE_OUTPUT_PER_1M_TOKENS_USD = 2.50
+
+
 def _pricing_rates_usd_per_1m_tokens(*, pricing_tier: str) -> Tuple[float, float]:
-    """Return (input_rate, output_rate) in USD per 1M tokens.
-
-    Args:
-        pricing_tier (str): 'batch' (default in this repo) or 'standard'.
-
-    Returns:
-        Tuple[float, float]: (input_usd_per_1m, output_usd_per_1m)
-    """
+    """Return (input_rate, output_rate) in USD per 1M tokens for 'batch' or 'standard'."""
     tier = (pricing_tier or 'batch').strip().lower()
     if tier == 'batch':
         return _BATCH_PRICE_INPUT_PER_1M_TOKENS_USD, _BATCH_PRICE_OUTPUT_PER_1M_TOKENS_USD
     if tier == 'standard':
+        # Batch pricing is 50% of standard.
         return 2.0 * _BATCH_PRICE_INPUT_PER_1M_TOKENS_USD, 2.0 * _BATCH_PRICE_OUTPUT_PER_1M_TOKENS_USD
     raise ValueError(f"Unknown pricing_tier={pricing_tier!r} (expected 'batch' or 'standard')")
-def _token_counter_model_name() -> str:
-    """Return the model name used for token counting.
 
-    Defaults to Gemini 2.5 Flash, per user request.
-    """
+
+def _token_counter_model_name() -> str:
+    """Model used for token counting (default: gemini-2.5-flash)."""
     return os.getenv('BACKTRACKING_TOKEN_COUNTER_MODEL', 'gemini-2.5-flash')
+
+
 @retry(wait=wait_random_exponential(min=1, max=30), stop=stop_after_attempt(5))
 def _count_tokens_for_text(client: Any, text: str) -> int:
     """Count tokens for a text using Gemini's official token counter."""
@@ -72,23 +85,25 @@ def _count_tokens_for_text(client: Any, text: str) -> int:
     if total is None:
         raise ValueError('count_tokens response missing total_tokens')
     return int(total)
+
+
 def _sample_indices(n: int, k: int) -> List[int]:
     """Deterministic sample: first k indices in [0, n)."""
     return list(range(min(n, max(0, k))))
+
+
 def _estimate_output_tokens_from_existing(
     *,
     client: Any,
     existing_results: List['BacktrackingResult'],
     sample_k: int,
 ) -> Optional[float]:
-    """Estimate average output tokens from already-parsed results.
-
-    We serialize the canonical JSON object we asked for and count tokens on that.
-    Returns None if there are no usable existing results.
-    """
+    """Estimate average output tokens from existing results; None if there are none."""
     if not existing_results:
         print("no results")
         return None
+
+    # Prefer API usage metadata (including parse-failed rows), which reflects billed tokens.
     with_usage = [
         r
         for r in existing_results
@@ -97,10 +112,12 @@ def _estimate_output_tokens_from_existing(
     if with_usage:
         sample = with_usage[: min(sample_k, len(with_usage))]
         return float(np.mean([int(r.total_tokens - r.prompt_tokens) for r in sample]))
+
     good = [r for r in existing_results if not r.error]
     if not good:
         print("not good")
         return None
+
     sample = good[: min(sample_k, len(good))]
     token_counts: List[int] = []
     for r in sample:
@@ -112,7 +129,10 @@ def _estimate_output_tokens_from_existing(
             'overall_reasoning': r.overall_reasoning or '',
         }
         token_counts.append(_count_tokens_for_text(client, json.dumps(payload, ensure_ascii=False)))
+
     return float(np.mean(token_counts)) if token_counts else None
+
+
 def _estimate_cost_for_pair(
     *,
     dataset: str,
@@ -124,17 +144,16 @@ def _estimate_cost_for_pair(
     sample_k_outputs: int,
     pricing_tier: str,
 ) -> Optional[Dict[str, Any]]:
-    """Estimate token cost for remaining traces for a single (dataset, model).
-
-    Uses Gemini token counter for sampled prompts and sampled outputs, then extrapolates.
-    """
+    """Estimate token cost for the remaining traces of one (dataset, model) by sampling and extrapolating."""
     pickle_path = Path('outputs/traces') / dataset / f'traces_{model}.pkl'
     if not pickle_path.exists():
         return None
+
     data = load_trace_pickle(pickle_path)
     traces, _ = get_traces_and_correctness(data, dataset)
     if smoke_n and smoke_n > 0:
         traces = traces[: min(smoke_n, len(traces))]
+
     results_path = _results_path(output_dir, dataset, model)
     existing_results = _load_existing_results(results_path)
     processed = _processed_indices(existing_results)
@@ -167,9 +186,11 @@ def _estimate_cost_for_pair(
             'estimated_output_cost_usd': 0.0,
             'token_counter_model': _token_counter_model_name(),
         }
+
     client = _ensure_gemini_client()
     system_instruction = system_instruction_backtracking[dataset]
     remaining_indices = sorted(target)
+
     sample_indices = [remaining_indices[i] for i in _sample_indices(len(remaining_indices), sample_k_prompts)]
     prompt_tokens: List[int] = []
     for idx in sample_indices:
@@ -177,23 +198,30 @@ def _estimate_cost_for_pair(
         prompt_tokens.append(_count_tokens_for_text(client, system_instruction + "\n\n" + user_prompt))
     avg_prompt_tokens = float(np.mean(prompt_tokens)) if prompt_tokens else 0.0
     est_total_input_tokens_initial = int(round(avg_prompt_tokens * remaining))
+
     avg_output_tokens = _estimate_output_tokens_from_existing(
         client=client,
         existing_results=existing_results,
         sample_k=sample_k_outputs,
     )
     if avg_output_tokens is None:
+        # Fallback when no outputs exist yet.
         try:
             max_output_tokens = int(os.getenv('BACKTRACKING_MAX_OUTPUT_TOKENS', '2048'))
         except Exception:
             max_output_tokens = 2048 * 2
         avg_output_tokens = float(2048)
+
     est_total_output_tokens_initial = int(round(avg_output_tokens * remaining))
+
+    # Resubmissions add fail_rate times the initial cost.
     est_total_input_tokens = (fail_rate + 1) * (est_total_input_tokens_initial)
     est_total_output_tokens = (fail_rate + 1) * (est_total_output_tokens_initial)
+
     input_rate, output_rate = _pricing_rates_usd_per_1m_tokens(pricing_tier=pricing_tier)
     input_cost = (est_total_input_tokens / 1_000_000.0) * input_rate
     output_cost = (est_total_output_tokens / 1_000_000.0) * output_rate
+
     return {
         'dataset': dataset,
         'model': model,
@@ -210,6 +238,8 @@ def _estimate_cost_for_pair(
         'estimated_total_cost_usd': float(input_cost + output_cost),
         'token_counter_model': _token_counter_model_name(),
     }
+
+
 @dataclass
 class SubmittedBatch:
     job_name: str
@@ -217,9 +247,11 @@ class SubmittedBatch:
     metadata_file: Path
     dataset: str
     model: str
-    batch_type: str
+    batch_type: str  # 'initial' or 'resubmit'
     attempt: int
     indices: List[int]
+
+# Plot colors per model.
 MODEL_COLORS = {
     'Qwen/Qwen3-0.6B': 'hsl(15, 85%, 45%)',
     'Qwen/Qwen3-4B': 'hsl(22, 85%, 40%)',
@@ -239,20 +271,25 @@ MODEL_COLORS = {
     'nvidia/OpenReasoning-Nemotron-32B': 'hsl(150, 85%, 32%)',
     'math_ground_truth': 'hsl(145, 85%, 42%)',
 }
+
 def get_model_color(model_name):
     """Get consistent color for a model"""
     if model_name in MODEL_COLORS:
         return MODEL_COLORS[model_name]
+
     normalized_name = model_name.replace('/', '_')
     if normalized_name in MODEL_COLORS:
         return MODEL_COLORS[normalized_name]
+
     alt_name = model_name.replace('_', '/')
     if alt_name in MODEL_COLORS:
         return MODEL_COLORS[alt_name]
+
     hash_val = hash(model_name)
     hue = (hash_val % 360)
     lightness = 35 + (abs(hash_val) % 15)
     return f'hsl({hue}, 80%, {lightness}%)'
+
 def hsl_to_rgb(hsl_str):
     """Convert HSL string to RGB tuple for matplotlib."""
     import colorsys
@@ -264,10 +301,14 @@ def hsl_to_rgb(hsl_str):
     l = int(parts[2].strip('%')) / 100.0
     r, g, b = colorsys.hls_to_rgb(h, l, s)
     return (r, g, b)
+
+# Load .env without overriding variables already set in the environment.
 load_dotenv(f".{os.getenv('USER')}.env" if os.getenv("USER") else ".env", override=False)
+
 class ParseErrorFilter(logging.Filter):
     def filter(self, record):
         return "Failed to parse result for idx" not in record.getMessage() and "countTokens" not in record.getMessage()
+
 log_level = os.getenv('BACKTRACKING_LOG_LEVEL', 'INFO').upper()
 logging.basicConfig(
     level=getattr(logging, log_level, logging.INFO),
@@ -277,8 +318,11 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 logger.addFilter(ParseErrorFilter())
 logger.info("Loaded environment variables from .env")
+
+# Gemini client is created lazily on first use.
 _api_configured = False
 _client = None
+
 def _ensure_gemini_client():
     global _api_configured, _client
     if not _api_configured:
@@ -289,6 +333,7 @@ def _ensure_gemini_client():
         _api_configured = True
         logger.info("Gemini client configured")
     return _client
+
 @dataclass
 class BacktrackingResult:
     index: int
@@ -298,27 +343,38 @@ class BacktrackingResult:
     confidence: float
     overall_reasoning: str
     error: Optional[str] = None
+    # Optional token-usage metadata (when available from API responses)
     prompt_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
     total_tokens: Optional[int] = None
     finish_reason: Optional[str] = None
+
 def load_trace_pickle(pickle_path: Path) -> Dict:
     """Load a trace pickle file."""
     with open(pickle_path, 'rb') as f:
         return pickle.load(f)
+
 def get_traces_and_correctness(data: Dict, dataset: str) -> Tuple[List[str], List[int]]:
     """Extract traces and correctness scores from loaded data."""
     traces = data['data']['traces']
     scores = data['data']['scores']
     return traces, scores
+
+
 def _results_path(output_dir: Path, dataset: str, model: str) -> Path:
     return output_dir / f'backtracking_{dataset}_{model}.pkl'
+
+
 def _batch_dir(output_dir: Path) -> Path:
     d = output_dir / 'batch_jobs'
     d.mkdir(exist_ok=True, parents=True)
     return d
+
+
 def _failed_pool_path(output_dir: Path, dataset: str, model: str) -> Path:
     return _batch_dir(output_dir) / f'failed_to_reprocess_{dataset}_{model}.json'
+
+
 def _load_failed_pool(output_dir: Path, dataset: str, model: str) -> Set[int]:
     path = _failed_pool_path(output_dir, dataset, model)
     if not path.exists():
@@ -331,22 +387,31 @@ def _load_failed_pool(output_dir: Path, dataset: str, model: str) -> Set[int]:
         return set()
     except Exception:
         return set()
+
+
 def _save_failed_pool(output_dir: Path, dataset: str, model: str, indices: Set[int]) -> None:
     path = _failed_pool_path(output_dir, dataset, model)
     with open(path, 'w') as f:
         json.dump(sorted(indices), f, indent=2)
+
+
 def _load_existing_results(results_path: Path) -> List['BacktrackingResult']:
     if not results_path.exists():
         return []
     try:
         with open(results_path, 'rb') as f:
             existing_data = pickle.load(f)
+        # Accepted formats:
+        # 1) {'results': [<dict>], 'analysis': ..., 'timestamp': ...}
+        # 2) [<dict>, <dict>, ...]
+        # 3) [BacktrackingResult, BacktrackingResult, ...]
         if isinstance(existing_data, dict):
             raw_results = existing_data.get('results', [])
         elif isinstance(existing_data, list):
             raw_results = existing_data
         else:
             return []
+
         parsed: List[BacktrackingResult] = []
         for item in raw_results:
             if isinstance(item, BacktrackingResult):
@@ -372,8 +437,13 @@ def _load_existing_results(results_path: Path) -> List['BacktrackingResult']:
     except Exception as e:
         print(e)
         return []
+
+
 def _processed_indices(existing_results: List['BacktrackingResult']) -> Set[int]:
+    # Parse failures are retried via the failed pool, so every stored index counts as processed.
     return {r.index for r in existing_results}
+
+
 def _inflight_indices(batch_dir: Path, dataset: str, model: str) -> Set[int]:
     inflight: Set[int] = set()
     for meta_path in batch_dir.glob('*_metadata.json'):
@@ -384,10 +454,12 @@ def _inflight_indices(batch_dir: Path, dataset: str, model: str) -> Set[int]:
                 continue
             if meta.get('status') in {'completed', 'failed', 'cancelled', 'expired'}:
                 continue
+
             if isinstance(meta.get('indices'), list):
                 for idx in meta['indices']:
                     inflight.add(int(idx))
             else:
+                # Metadata without 'indices' stores a contiguous range.
                 start = meta.get('start_index')
                 end = meta.get('end_index')
                 if isinstance(start, int) and isinstance(end, int) and end > start:
@@ -395,6 +467,8 @@ def _inflight_indices(batch_dir: Path, dataset: str, model: str) -> Set[int]:
         except Exception:
             continue
     return inflight
+
+
 def _correctness_for_results(results: List['BacktrackingResult'], correctness: List[int]) -> List[int]:
     out: List[int] = []
     for r in results:
@@ -403,12 +477,10 @@ def _correctness_for_results(results: List['BacktrackingResult'], correctness: L
         else:
             out.append(0)
     return out
-def str2bool(v):
-    """Convert common string representations to boolean for argparse.
 
-    Accepts values like 'true', 'false', '1', '0', 'yes', 'no'.
-    If called with no value (None) it returns True (matches present flag semantics).
-    """
+
+def str2bool(v):
+    """Parse a boolean argparse value; None (bare flag) means True."""
     if isinstance(v, bool):
         return v
     if v is None:
@@ -420,14 +492,10 @@ def str2bool(v):
         if v_lower in ('false', '0', 'f', 'no', 'n'):
             return False
     raise argparse.ArgumentTypeError('Boolean value expected.')
-def smoke_arg(v):
-    """Parse --smoke-test which can be: absent, present, true/false, or an integer N.
 
-    - If flag is present with no value: returns 75
-    - If value is truthy: returns 75
-    - If value is falsy: returns 0
-    - If value is an int (or int-like string): returns that int
-    """
+
+def smoke_arg(v):
+    """Parse --smoke-test: bare flag or true -> 75, false -> 0, integer N -> N."""
     if v is None:
         return 75
     if isinstance(v, int):
@@ -443,6 +511,7 @@ def smoke_arg(v):
         if s in ('false', '0', 'f', 'no', 'n'):
             return 0
     raise argparse.ArgumentTypeError('smoke-test expects true/false or an integer N')
+
 @retry(wait=wait_random_exponential(multiplier=1, min=4, max=120), stop=stop_after_attempt(5))
 def call_gemini_api(prompt: str, system_instruction: str, model_name: str = "gemini-2.5-flash") -> str:
     """Calls Gemini API with retry logic."""
@@ -462,7 +531,9 @@ def call_gemini_api(prompt: str, system_instruction: str, model_name: str = "gem
         raise ValueError("Gemini response missing text")
     logger.debug("Gemini API call successful, response length: %d", len(text))
     return text.strip()
+
 def _schema_text() -> str:
+    # Must match src.utils.prompts.system_instruction_backtracking_*.
     return (
         "Return ONLY valid JSON (no markdown, no extra text).\n"
         "Schema (all keys required):\n"
@@ -482,13 +553,18 @@ def _schema_text() -> str:
         "- backtracking_steps must be [] if no backtracking.\n"
         "- confidence must be in [0, 1].\n"
     )
+
+
 def build_backtracking_prompt(trace: str) -> str:
+    # Keep the user content minimal; system instruction is provided separately.
     return (
         "Reasoning trace:\n"
         "--- TRACE START ---\n"
         f"{trace}\n"
         "--- TRACE END ---\n"
     )
+
+
 def build_reprocess_prompt(bad_output: str) -> str:
     return (
         "You are a JSON repair tool. "
@@ -501,6 +577,8 @@ def build_reprocess_prompt(bad_output: str) -> str:
         "--- BAD OUTPUT END ---\n\n"
         "Output ONLY the repaired JSON."
     )
+
+
 def _extract_json_text(text: str) -> str:
     if not text:
         return text
@@ -516,8 +594,12 @@ def _extract_json_text(text: str) -> str:
     if start != -1 and end != -1 and end > start:
         return content[start:end + 1]
     return content
+
+
 def _parse_backtracking_json(text: str) -> Dict[str, Any]:
     return json.loads(_extract_json_text(text))
+
+
 def _normalize_backtracking_dict(d: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         'backtracking_detected': bool(d.get('backtracking_detected', False)),
@@ -532,11 +614,14 @@ def _normalize_backtracking_dict(d: Dict[str, Any]) -> Dict[str, Any]:
         out['confidence'] = 1.0
     if not isinstance(out['backtracking_steps'], list):
         out['backtracking_steps'] = []
+
+    # Normalize steps to {step_number, reason}.
     normalized_steps: List[Dict[str, Any]] = []
     for s in out['backtracking_steps']:
         if not isinstance(s, dict):
             continue
         step_number = s.get('step_number', None)
+        # Merge other keys into a single reason string.
         reason = s.get('reason', None)
         if reason is None:
             reason = s.get('reasoning', None)
@@ -554,19 +639,25 @@ def _normalize_backtracking_dict(d: Dict[str, Any]) -> Dict[str, Any]:
         normalized_steps.append({'step_number': step_number_int, 'reason': str(reason or '')})
     out['backtracking_steps'] = normalized_steps
     return out
+
+
 def create_batch_jsonl_file(request_lines: List[Dict[str, Any]], batch_file_path: Path) -> None:
     """Create a JSONL file for batch processing.
 
     Each line must be: {"key": str, "request": <GenerateContentRequest dict>}.
     """
     logger.info("Creating batch JSONL file with %d requests", len(request_lines))
+
     with open(batch_file_path, 'w', encoding='utf-8') as f:
         for line in request_lines:
             f.write(json.dumps(line, ensure_ascii=False) + '\n')
+
     logger.info("Created batch file: %s", batch_file_path)
+
 def submit_batch_job(jsonl_file_path: Path, display_name: str) -> str:
     """Submit a batch job and return the job name."""
     client = _ensure_gemini_client()
+
     logger.info(f"Uploading batch file: {jsonl_file_path}")
     uploaded_file = client.files.upload(
         file=str(jsonl_file_path),
@@ -576,15 +667,19 @@ def submit_batch_job(jsonl_file_path: Path, display_name: str) -> str:
         )
     )
     logger.info(f"Uploaded file: {uploaded_file.name}")
+
     logger.info("Creating batch job...")
     batch_job = client.batches.create(
         model="models/gemini-2.5-flash",
         src=types.BatchJobSource(file_name=uploaded_file.name),
         config=types.CreateBatchJobConfig(display_name=display_name),
     )
+
     job_name = batch_job.name
     logger.info(f"Created batch job: {job_name}")
     return job_name
+
+
 def submit_traces_batch(
     *,
     dataset: str,
@@ -600,6 +695,7 @@ def submit_traces_batch(
 ) -> SubmittedBatch:
     """Submit a single batch job and exit (no waiting)."""
     batch_dir = _batch_dir(output_dir)
+
     try:
         max_output_tokens = int(os.getenv('BACKTRACKING_MAX_OUTPUT_TOKENS', '2048'))
     except Exception:
@@ -615,8 +711,10 @@ def submit_traces_batch(
             max_output_tokens = max_output_tokens
     if max_output_tokens <= 0:
         max_output_tokens = 2048
+
     timestamp = int(time.time())
     batch_file_path = batch_dir / f"batch_{batch_type}_{dataset}_{model}_{timestamp}.jsonl"
+
     request_lines: List[Dict[str, Any]] = []
     for idx, prompt in zip(indices, prompts):
         request: Dict[str, Any] = {
@@ -632,17 +730,22 @@ def submit_traces_batch(
                 'responseMimeType': 'application/json',
             },
         }
+
         if system_instruction:
             request['systemInstruction'] = {'parts': [{'text': system_instruction}]}
+
         request_lines.append(
             {
                 'key': f'idx_{idx}',
                 'request': request,
             }
         )
+
     create_batch_jsonl_file(request_lines, batch_file_path)
+
     display_name = f"backtracking_{batch_type}_{dataset}_{model}_{timestamp}"
     job_name = submit_batch_job(batch_file_path, display_name)
+
     metadata = {
         'job_name': job_name,
         'batch_file': str(batch_file_path),
@@ -658,6 +761,7 @@ def submit_traces_batch(
     metadata_file = batch_dir / f"{job_name.replace('/', '_')}_metadata.json"
     with open(metadata_file, 'w') as f:
         json.dump(metadata, f, indent=2)
+
     logger.info("Submitted %s batch job %s with %d items", batch_type, job_name, len(indices))
     return SubmittedBatch(
         job_name=job_name,
@@ -669,10 +773,13 @@ def submit_traces_batch(
         attempt=attempt,
         indices=indices,
     )
+
 def monitor_batch_job(job_name: str, check_interval: int = 30) -> dict:
     """Monitor a batch job until completion and return results."""
     client = _ensure_gemini_client()
+
     logger.info(f"Monitoring batch job: {job_name}")
+
     completed_states = {
         'JOB_STATE_SUCCEEDED',
         'JOB_STATE_PARTIALLY_SUCCEEDED',
@@ -680,13 +787,17 @@ def monitor_batch_job(job_name: str, check_interval: int = 30) -> dict:
         'JOB_STATE_CANCELLED',
         'JOB_STATE_EXPIRED',
     }
+
     while True:
         batch_job = client.batches.get(name=job_name)
         state = batch_job.state.name if hasattr(batch_job.state, "name") else str(batch_job.state)
         logger.info(f"Job state: {state}")
+
         if state in completed_states:
             break
+
         time.sleep(check_interval)
+
     if state in {'JOB_STATE_SUCCEEDED', 'JOB_STATE_PARTIALLY_SUCCEEDED'}:
         logger.info("Batch job succeeded, retrieving results...")
         return retrieve_batch_results(client, batch_job)
@@ -696,28 +807,38 @@ def monitor_batch_job(job_name: str, check_interval: int = 30) -> dict:
             error_msg += f" - Error: {batch_job.error}"
         logger.error(error_msg)
         raise Exception(error_msg)
+
 def retrieve_batch_results(client, batch_job) -> dict:
     """Retrieve results from a completed batch job."""
     results = {}
+
     if getattr(batch_job, "dest", None) and getattr(batch_job.dest, "file_name", None):
+        # Results are in a file
         result_file_name = batch_job.dest.file_name
         logger.info(f"Downloading result file: {result_file_name}")
+
         file_content = client.files.download(file=result_file_name)
         content_str = file_content.decode('utf-8')
+
+        # Parse JSONL results
         for line in content_str.strip().split('\n'):
             if line.strip():
                 result_obj = json.loads(line)
                 key = result_obj['key']
                 results[key] = result_obj
+
     elif getattr(batch_job, "dest", None) and getattr(batch_job.dest, "inlined_responses", None):
+        # Results are inline
         for i, inline_response in enumerate(batch_job.dest.inlined_responses):
             key = f"trace_{i}"
             results[key] = {
                 'response': inline_response.response,
                 'error': inline_response.error
             }
+
     logger.info(f"Retrieved {len(results)} results from batch job")
     return results
+
 def process_batch_results(batch_results: dict) -> Tuple[List[BacktrackingResult], Dict[int, str]]:
     """Parse batch JSONL results into BacktrackingResult objects.
 
@@ -725,6 +846,7 @@ def process_batch_results(batch_results: dict) -> Tuple[List[BacktrackingResult]
     """
     results: List[BacktrackingResult] = []
     bad_outputs: Dict[int, str] = {}
+
     for key, result_obj in batch_results.items():
         if not isinstance(key, str) or not key.startswith('idx_'):
             continue
@@ -732,6 +854,7 @@ def process_batch_results(batch_results: dict) -> Tuple[List[BacktrackingResult]
             idx = int(key.split('_', 1)[1])
         except Exception:
             continue
+
         if isinstance(result_obj, dict) and result_obj.get('error'):
             results.append(
                 BacktrackingResult(
@@ -745,19 +868,23 @@ def process_batch_results(batch_results: dict) -> Tuple[List[BacktrackingResult]
                 )
             )
             continue
+
         response_obj: Optional[Dict[str, Any]] = None
         if isinstance(result_obj, dict):
             candidate = result_obj.get('response')
             if isinstance(candidate, dict):
                 response_obj = candidate
+
         text: Optional[str] = None
         finish_reason: Optional[str] = None
         prompt_tokens: Optional[int] = None
         output_tokens: Optional[int] = None
         total_tokens: Optional[int] = None
+
         try:
             if not isinstance(response_obj, dict):
                 raise ValueError('Missing response object')
+
             usage = response_obj.get('usageMetadata') or response_obj.get('usage_metadata') or {}
             if isinstance(usage, dict):
                 pt = usage.get('promptTokenCount') or usage.get('prompt_token_count') or usage.get('prompt_tokens')
@@ -773,6 +900,7 @@ def process_batch_results(batch_results: dict) -> Tuple[List[BacktrackingResult]
                     output_tokens = ct
                 if isinstance(tt, int):
                     total_tokens = tt
+
             candidates = response_obj.get('candidates')
             if isinstance(candidates, list) and candidates:
                 cand0 = candidates[0]
@@ -782,15 +910,19 @@ def process_batch_results(batch_results: dict) -> Tuple[List[BacktrackingResult]
                         finish_reason = fr
                     content = cand0.get('content') or {}
                     parts = content.get('parts') or []
+
                     text_chunks: List[str] = []
                     if isinstance(parts, list):
                         for part in parts:
                             if isinstance(part, dict) and isinstance(part.get('text'), str):
                                 text_chunks.append(part['text'])
+
                     if text_chunks:
                         text = ''.join(text_chunks)
+
             if not text:
                 raise ValueError('Missing response text')
+
             parsed = _normalize_backtracking_dict(_parse_backtracking_json(str(text)))
             results.append(
                 BacktrackingResult(
@@ -838,30 +970,39 @@ def process_batch_results(batch_results: dict) -> Tuple[List[BacktrackingResult]
                     finish_reason=finish_reason,
                 )
             )
+
     results.sort(key=lambda r: r.index)
     return results, bad_outputs
+
+
 def submit_missing_traces(*, dataset: str, model: str, output_dir: Path, smoke_n: int) -> None:
     """Submit ONE batch job containing all missing traces for (dataset, model) and exit."""
     pickle_path = Path('outputs/traces') / dataset / f'traces_{model}.pkl'
     logger.info("Loading %s", pickle_path)
     data = load_trace_pickle(pickle_path)
     traces, _ = get_traces_and_correctness(data, dataset)
+
     if smoke_n and smoke_n > 0:
         traces = traces[: min(smoke_n, len(traces))]
+
     results_path = _results_path(output_dir, dataset, model)
     existing_results = _load_existing_results(results_path)
     processed = _processed_indices(existing_results)
     failed_pool = _load_failed_pool(output_dir, dataset, model)
     inflight = _inflight_indices(_batch_dir(output_dir), dataset, model)
+
     available_indices = set(range(len(traces)))
     target = (available_indices - processed) | failed_pool
     target = {i for i in target if i not in inflight and 0 <= i < len(traces)}
+
     if not target:
         print(f"No missing traces to submit for {dataset}/{model}.")
         return
+
     indices = sorted(target)
     system_instruction = system_instruction_backtracking[dataset]
     prompts = [build_backtracking_prompt(traces[i]) for i in indices]
+
     submit_traces_batch(
         dataset=dataset,
         model=model,
@@ -872,21 +1013,30 @@ def submit_missing_traces(*, dataset: str, model: str, output_dir: Path, smoke_n
         system_instruction=system_instruction,
         output_dir=output_dir,
     )
+
     print(f"Submitted 1 batch with {len(indices)} traces for {dataset}/{model}.")
+
+
 def check_batches_and_collect(*, dataset: str, model: str, output_dir: Path, dry_run: bool = False) -> None:
     """Check batch jobs, collect completed results, and resubmit parse failures with original prompts."""
     batch_dir = _batch_dir(output_dir)
     results_path = _results_path(output_dir, dataset, model)
+
     pickle_path = Path('outputs/traces') / dataset / f'traces_{model}.pkl'
     data = load_trace_pickle(pickle_path)
     traces, correctness = get_traces_and_correctness(data, dataset)
+    # Subset pickles map list positions to original dataset indices; carried into the output.
+    explicit_indices = data.get('data', {}).get('indices', None)
+
     existing_results = _load_existing_results(results_path)
     merged_by_idx: Dict[int, BacktrackingResult] = {r.index: r for r in existing_results}
     failed_pool = _load_failed_pool(output_dir, dataset, model)
+
     meta_files = sorted(batch_dir.glob('*_metadata.json'))
     if not meta_files:
         print("No batch metadata files found.")
         return
+
     client = _ensure_gemini_client()
     any_collected = False
     all_collected_ids, all_failed_ids = 0, 0
@@ -896,43 +1046,59 @@ def check_batches_and_collect(*, dataset: str, model: str, output_dir: Path, dry
                 meta = json.load(f)
         except Exception:
             continue
+
         if meta.get('dataset') != dataset or meta.get('model') != model:
             continue
+
         job_name = meta.get('job_name')
         if not job_name:
             continue
+
         if meta.get('status') in {'completed', 'failed', 'cancelled', 'expired'}:
             continue
+
         batch_job = client.batches.get(name=job_name)
         state = batch_job.state.name if hasattr(batch_job.state, 'name') else str(batch_job.state)
         meta['last_state'] = state
         meta['last_checked_at'] = int(time.time())
+
         if state not in {'JOB_STATE_SUCCEEDED', 'JOB_STATE_PARTIALLY_SUCCEEDED'}:
             meta['status'] = 'submitted'
             with open(meta_path, 'w') as f:
                 json.dump(meta, f, indent=2)
             print(f"{job_name}: {state}")
             continue
+
         batch_results = retrieve_batch_results(client, batch_job)
         parsed_results, bad_outputs = process_batch_results(batch_results)
+
         parse_failed: List[int] = []
         good_indices: Set[int] = set()
+
         for r in parsed_results:
+            # A successful result always replaces an error result.
             if r.error:
+                # Only parse errors are retried.
                 if r.error.startswith('Parse error'):
                     parse_failed.append(r.index)
                 existing = merged_by_idx.get(r.index)
                 if existing is None or existing.error:
                     merged_by_idx[r.index] = r
                 continue
+
             merged_by_idx[r.index] = r
             good_indices.add(r.index)
+
         if good_indices & failed_pool:
             failed_pool -= good_indices
+
+        # Keep raw unparseable outputs for inspection.
         if bad_outputs:
             bad_path = batch_dir / f"{job_name.replace('/', '_')}_bad_outputs.json"
             with open(bad_path, 'w') as f:
                 json.dump({str(k): v for k, v in bad_outputs.items()}, f)
+
+        # Parse failures are resubmitted with the original prompts.
         if parse_failed:
             parse_failed = sorted(set(parse_failed))
             failed_pool |= set(parse_failed)
@@ -958,22 +1124,28 @@ def check_batches_and_collect(*, dataset: str, model: str, output_dir: Path, dry
                     output_dir=output_dir,
                     max_output_tokens_multiplier=16.0,
                 )
+
         _save_failed_pool(output_dir, dataset, model, failed_pool)
+
         merged_results = [merged_by_idx[i] for i in sorted(merged_by_idx.keys())]
         analysis = analyze_backtracking(merged_results, _correctness_for_results(merged_results, correctness))
-        save_results(merged_results, analysis, results_path)
+        save_results(merged_results, analysis, results_path, explicit_indices=explicit_indices)
+
         any_collected = True
         if not dry_run:
             meta['status'] = 'completed'
             meta['completed_at'] = int(time.time())
             with open(meta_path, 'w') as f:
                 json.dump(meta, f, indent=2)
+
         print(f"{job_name}: collected {len(good_indices)} ok, {len(parse_failed)} parse-failed")
         all_failed_ids += len(parse_failed)
         all_collected_ids += len(good_indices)
     if not any_collected:
         print("No completed batches to collect on this check.")
     return all_collected_ids, all_failed_ids
+
+
 def check_all_batches_and_collect(*, output_dir: Path, dry_run: bool = False) -> None:
     """Dataset/model agnostic batch collector.
 
@@ -985,6 +1157,7 @@ def check_all_batches_and_collect(*, output_dir: Path, dry_run: bool = False) ->
     if not meta_files:
         print("No batch metadata files found.")
         return
+
     pairs: Set[tuple[str, str]] = set()
     for meta_path in meta_files:
         try:
@@ -992,10 +1165,12 @@ def check_all_batches_and_collect(*, output_dir: Path, dry_run: bool = False) ->
                 meta = json.load(f)
         except Exception:
             continue
+
         dataset = meta.get('dataset')
         model = meta.get('model')
         if isinstance(dataset, str) and isinstance(model, str) and dataset and model:
             pairs.add((dataset, model))
+
     if not pairs:
         print("No (dataset, model) pairs found in batch metadata.")
         return
@@ -1007,6 +1182,7 @@ def check_all_batches_and_collect(*, output_dir: Path, dry_run: bool = False) ->
             all_c += c
             all_f += f
         except FileNotFoundError as e:
+            # Skip if the underlying traces pickle is missing.
             print(f"Skipping {dataset}/{model}: {e}")
         except Exception as e:
             print(f"Error collecting {dataset}/{model}: {e}")
@@ -1015,9 +1191,11 @@ def analyze_backtracking(results: List[BacktrackingResult], correctness: List[in
     """Analyze backtracking results and compute metrics."""
     backtracks = [len(r.backtracking_steps) for r in results if r.backtracking_detected]
     if any(c not in (0, 1) for c in correctness):
+        # Connections scores are 0-4 groups solved; 4 counts as correct.
         correctness = [1 if c == 4 else 0 for c in correctness]
     correct_backtracks = [len(r.backtracking_steps) for r, corr in zip(results, correctness) if corr == 1 and r.backtracking_detected]
     incorrect_backtracks = [len(r.backtracking_steps) for r, corr in zip(results, correctness) if corr == 0 and r.backtracking_detected]
+
     return {
         'total_traces': len(results),
         'backtracking_detected': sum(1 for r in results if r.backtracking_detected),
@@ -1029,9 +1207,11 @@ def analyze_backtracking(results: List[BacktrackingResult], correctness: List[in
             correctness
         )[0] if results else 0
     }
+
 def plot_results(results: List[BacktrackingResult], correctness: List[int], output_dir: Path):
     """Generate plots for backtracking analysis."""
     output_dir.mkdir(exist_ok=True)
+
     steps = [len(r.backtracking_steps) for r in results if r.backtracking_detected]
     if steps:
         plt.figure(figsize=(10, 6))
@@ -1041,6 +1221,7 @@ def plot_results(results: List[BacktrackingResult], correctness: List[int], outp
         plt.ylabel('Frequency')
         plt.savefig(output_dir / 'backtracking_steps_dist.png')
         plt.close()
+
     backtrack_counts = [len(r.backtracking_steps) if r.backtracking_detected else 0 for r in results]
     plt.figure(figsize=(10, 6))
     sns.boxplot(x=correctness, y=backtrack_counts)
@@ -1049,8 +1230,9 @@ def plot_results(results: List[BacktrackingResult], correctness: List[int], outp
     plt.ylabel('Backtracking Steps')
     plt.savefig(output_dir / 'backtracking_vs_correctness.png')
     plt.close()
-def save_results(results: List[BacktrackingResult], analysis: Dict, output_path: Path):
-    """Save results in migratable format (pickle for now, can be adapted for DB)."""
+
+def save_results(results: List[BacktrackingResult], analysis: Dict, output_path: Path, explicit_indices: list = None):
+    """Save results to a pickle, backing up any existing file first."""
     if output_path.exists():
         backup_dir = output_path.parent / "backups"
         backup_dir.mkdir(exist_ok=True, parents=True)
@@ -1060,29 +1242,39 @@ def save_results(results: List[BacktrackingResult], analysis: Dict, output_path:
             logger.warning("Backed up existing results to %s", backup_path)
         except Exception as e:
             logger.warning("Failed to back up existing results %s: %s", output_path, e)
+
     data = {
         'results': [r.__dict__ for r in results],
         'analysis': analysis,
-        'timestamp': pd.Timestamp.now().isoformat()
+        'timestamp': pd.Timestamp.now().isoformat(),
+        # Only for subset runs: list position -> original dataset index.
+        **({"indices": explicit_indices} if explicit_indices is not None else {}),
     }
     with open(output_path, 'wb') as f:
         pickle.dump(data, f)
+
 def check_coverage(output_dir: str = 'outputs/backtracking_analysis'):
     """Check coverage of backtracking analysis files vs total traces needed."""
     output_dir_path = Path(output_dir)
     traces_dir = Path('outputs/traces')
-    datasets = ['math', 'gpqa', 'connections']
+
+    datasets = ['math', 'gpqa', 'connections', 'lsat']
     coverage = {}
+
     for dataset in datasets:
         dataset_traces_dir = traces_dir / dataset
         if not dataset_traces_dir.exists():
             continue
+
         coverage[dataset] = {}
         total_traces_needed = 0
+
         trace_files = list(dataset_traces_dir.glob('traces_*.pkl'))
+
         for trace_file in trace_files:
             model = trace_file.stem.replace('traces_', '')
             backtracking_file = output_dir_path / f'backtracking_{dataset}_{model}.pkl'
+
             try:
                 with open(trace_file, 'rb') as f:
                     trace_data = pickle.load(f)
@@ -1091,6 +1283,7 @@ def check_coverage(output_dir: str = 'outputs/backtracking_analysis'):
             except Exception as e:
                 print(f"Error loading {trace_file}: {e}")
                 continue
+
             if backtracking_file.exists():
                 try:
                     with open(backtracking_file, 'rb') as f:
@@ -1118,7 +1311,9 @@ def check_coverage(output_dir: str = 'outputs/backtracking_analysis'):
                     'backtracked_traces': 0,
                     'coverage': 0
                 }
+
         coverage[dataset]['total_traces_needed'] = total_traces_needed
+
     print("Backtracking Coverage Report:")
     for dataset, data in coverage.items():
         print(f"\n{dataset.upper()}:")
@@ -1131,17 +1326,22 @@ def check_coverage(output_dir: str = 'outputs/backtracking_analysis'):
             if model == 'total_traces_needed':
                 continue
             print(f"    {model}: {stats['backtracked_traces']}/{stats['total_traces']} ({stats['coverage']:.1%})")
+
     return coverage
+
 def process_need_to_complete(output_dir: str = 'outputs/backtracking_analysis', dataset: str = None, model: str = None):
     raise NotImplementedError(
         "Deprecated. Use --check-batches (it downloads completed batch results and schedules resubmit batches)."
     )
+
 def plot_backtracking_analysis(output_dir: str = 'outputs/backtracking_analysis'):
     output_dir_path = Path(output_dir)
     plots_dir = output_dir_path / 'plots'
     plots_dir.mkdir(exist_ok=True, parents=True)
-    datasets = ['gpqa', 'connections', 'math']
+
+    datasets = ['gpqa', 'connections', 'math', 'lsat']
     all_data = {}
+
     for dataset in datasets:
         dataset_data = {}
         traces_dir = output_dir_path / f'backtracking_{dataset}_*.pkl'
@@ -1151,12 +1351,16 @@ def plot_backtracking_analysis(output_dir: str = 'outputs/backtracking_analysis'
                 data = pickle.load(f)
             dataset_data[model] = data
         all_data[dataset] = dataset_data
+
     violin_data = []
     box_data = []
+
     for dataset in datasets:
         for model, data in all_data[dataset].items():
             results = data['results']
             analysis = data['analysis']
+
+            # For violin plots: backtracking steps per trace
             for result in results:
                 if result['backtracking_detected']:
                     steps = len(result['backtracking_steps'])
@@ -1168,6 +1372,9 @@ def plot_backtracking_analysis(output_dir: str = 'outputs/backtracking_analysis'
                     'backtracking_steps': steps,
                     'color': get_model_color(model)
                 })
+
+            # For box plots: backtracking steps by correctness
+            # Load the original pickle to get correctness
             pickle_path = Path('outputs/traces') / dataset / f'traces_{model}.pkl'
             if pickle_path.exists():
                 with open(pickle_path, 'rb') as f:
@@ -1175,6 +1382,7 @@ def plot_backtracking_analysis(output_dir: str = 'outputs/backtracking_analysis'
                 correctness = orig_data['data']['scores']
             else:
                 correctness = [0] * len(results)
+
             for i, result in enumerate(results):
                 corr = correctness[i] if i < len(correctness) else 0
                 if result['backtracking_detected']:
@@ -1188,6 +1396,8 @@ def plot_backtracking_analysis(output_dir: str = 'outputs/backtracking_analysis'
                     'correctness': 'Correct' if corr == 1 else 'Incorrect',
                     'color': 'green' if corr == 1 else 'red'
                 })
+
+    # Violin plots: save each as separate PDF
     for dataset in datasets + ['combined']:
         if dataset == 'combined':
             plot_data = violin_data
@@ -1197,11 +1407,16 @@ def plot_backtracking_analysis(output_dir: str = 'outputs/backtracking_analysis'
             plot_data = [d for d in violin_data if d['dataset'] == dataset]
             title = f'Backtracking Steps for {dataset.upper()} Dataset'
             filename = f'violin_{dataset}.png'
+
         if not plot_data:
             continue
+
         df = pd.DataFrame(plot_data)
+
         models_sorted = sorted(df['model'].unique())
+
         palette = {row['model']: hsl_to_rgb(row['color']) for row in plot_data}
+
         plt.figure(figsize=(12, 8))
         ax = sns.violinplot(data=df, x='model', y='backtracking_steps', palette=palette, hue='model', legend=False, order=models_sorted)
         plt.title(title)
@@ -1211,12 +1426,17 @@ def plot_backtracking_analysis(output_dir: str = 'outputs/backtracking_analysis'
         plt.tight_layout()
         plt.savefig(plots_dir / filename)
         plt.close()
+
+    # Box plots: correct vs incorrect for each dataset
     for dataset in datasets:
         plot_data = [d for d in box_data if d['dataset'] == dataset]
         if not plot_data:
             continue
+
         df = pd.DataFrame(plot_data)
+
         models_sorted = sorted(df['model'].unique())
+
         plt.figure(figsize=(12, 8))
         ax = sns.boxplot(data=df, x='model', y='backtracking_steps', hue='correctness', palette={'Correct': 'green', 'Incorrect': 'red'}, order=models_sorted)
         plt.title(f'Backtracking Steps by Correctness for {dataset.upper()} Dataset')
@@ -1227,38 +1447,54 @@ def plot_backtracking_analysis(output_dir: str = 'outputs/backtracking_analysis'
         plt.tight_layout()
         plt.savefig(plots_dir / f'boxplot_{dataset}.png')
         plt.close()
+
+    # Generate table of results
     table_data = {}
     for dataset in datasets:
         dataset_violin = [d for d in violin_data if d['dataset'] == dataset]
         dataset_box = [d for d in box_data if d['dataset'] == dataset]
+
         if not dataset_violin:
             continue
+
         df_violin = pd.DataFrame(dataset_violin)
         df_box = pd.DataFrame(dataset_box)
+
         models = sorted(df_violin['model'].unique())
         table_data[dataset] = {}
+
         for model in models:
             model_violin = df_violin[df_violin['model'] == model]
             model_box = df_box[df_box['model'] == model]
+
             avg_steps = model_violin['backtracking_steps'].mean()
             std_steps = model_violin['backtracking_steps'].std()
+
             correct_data = model_box[model_box['correctness'] == 'Correct']['backtracking_steps']
             incorrect_data = model_box[model_box['correctness'] == 'Incorrect']['backtracking_steps']
+
             avg_correct = correct_data.mean() if not correct_data.empty else 0
             avg_incorrect = incorrect_data.mean() if not incorrect_data.empty else 0
+
             table_data[dataset][model] = {
                 'avg_steps': avg_steps,
                 'std_steps': std_steps,
                 'avg_steps_correct': avg_correct,
                 'avg_steps_incorrect': avg_incorrect
             }
+
+    # Save as JSON
     import json
     with open(plots_dir / 'backtracking_table.json', 'w') as f:
         json.dump(table_data, f, indent=2)
+
+    # Generate LaTeX table
     all_models = set()
     for dataset in datasets:
         all_models.update(table_data[dataset].keys())
     all_models = sorted(all_models)
+
+    # Compute max and min for each metric per dataset
     max_min = {}
     for dataset in datasets:
         max_min[dataset] = {}
@@ -1268,6 +1504,7 @@ def plot_backtracking_analysis(output_dir: str = 'outputs/backtracking_analysis'
                 max_min[dataset][metric] = {'max': max(values), 'min': min(values)}
             else:
                 max_min[dataset][metric] = {'max': None, 'min': None}
+
     latex_content = r"""
 \begin{table}[h]
 \centering
@@ -1280,6 +1517,7 @@ def plot_backtracking_analysis(output_dir: str = 'outputs/backtracking_analysis'
  & Avg Steps & Std Steps & Avg Correct & Avg Incorrect & Avg Steps & Std Steps & Avg Correct & Avg Incorrect \\
 \hline
 """
+
     for model in all_models:
         row = [model]
         for dataset in datasets:
@@ -1300,24 +1538,30 @@ def plot_backtracking_analysis(output_dir: str = 'outputs/backtracking_analysis'
                     cell = "-"
                 row.append(cell)
         latex_content += " & ".join(row) + " \\\\\n"
+
     latex_content += r"""
 \hline
 \end{tabular}
 \end{table}
 """
+
     with open(plots_dir / 'backtracking_table.tex', 'w') as f:
         f.write(latex_content)
+
     with open(plots_dir / 'backtracking_table.tex', 'w') as f:
         f.write(latex_content)
+
     print(f"Plots and table saved to {plots_dir}")
+
 def main():
     parser = argparse.ArgumentParser(description='Analyze backtracking in reasoning traces')
-    parser.add_argument('--dataset', choices=['math', 'gpqa', 'connections', 'all'], help='Dataset to analyze or "all" for smoke test')
+    parser.add_argument('--dataset', choices=['math', 'gpqa', 'connections', 'lsat', 'all'], help='Dataset to analyze or "all" for smoke test')
     parser.add_argument('--model', help='Model name (e.g., Qwen_QwQ-32B); required unless dataset=all')
     parser.add_argument(
         '--smoke-test', nargs='?', const=75, default=0, type=smoke_arg,
         help='Submit only the first N traces for quick testing (default N=75). Accepts true/false or N.'
     )
+    # Accepted for compatibility; ignored.
     parser.add_argument('--max-concurrent', type=int, default=5, help='(ignored) Max concurrent API calls')
     parser.add_argument('--delay', type=float, default=5.0, help='(ignored) Delay between API calls (seconds)')
     parser.add_argument('--batch-size', type=int, default=200, help='(ignored) Number of traces per batch job')
@@ -1342,22 +1586,29 @@ def main():
         help='Pricing tier for --estimate-cost. Batch is ~50% off Standard for token costs.'
     )
     parser.add_argument('--submit-batch', action='store_true', help='Submit ONE batch job with all missing traces and exit (default)')
+
     args = parser.parse_args()
     print("Starting backtracking analysis with arguments:", args)
     if args.check_coverage:
         check_coverage(args.output_dir)
         return
+
     if args.plot_only:
         plot_backtracking_analysis(args.output_dir)
         return
+
     output_dir_path = Path(args.output_dir)
     output_dir_path.mkdir(exist_ok=True, parents=True)
+
     if args.estimate_cost:
         fail_rate = 0.10
+
+        # Sample sizes: larger for a single pair, smaller when scanning all pairs.
         sample_single_prompts = int(os.getenv('BACKTRACKING_ESTIMATE_SAMPLE_PROMPTS', '200'))
         sample_single_outputs = int(os.getenv('BACKTRACKING_ESTIMATE_SAMPLE_OUTPUTS', '100'))
         sample_multi_prompts = int(os.getenv('BACKTRACKING_ESTIMATE_SAMPLE_PROMPTS_MULTI', '50'))
         sample_multi_outputs = int(os.getenv('BACKTRACKING_ESTIMATE_SAMPLE_OUTPUTS_MULTI', '50'))
+
         def _print_estimate(est: Dict[str, Any]) -> None:
             print(
                 f"{est['dataset']}/{est['model']}: remaining={est['remaining_traces']}, "
@@ -1366,12 +1617,14 @@ def main():
                 f"cost=${est['estimated_total_cost_usd']:.4f} (in=${est['estimated_input_cost_usd']:.4f}, out=${est['estimated_output_cost_usd']:.4f}) "
                 f"tier={est.get('pricing_tier', args.pricing_tier)}"
             )
+
         input_rate, output_rate = _pricing_rates_usd_per_1m_tokens(pricing_tier=args.pricing_tier)
         print(
             f"Pricing assumptions ({args.pricing_tier}): "
             f"input=${input_rate}/1M tokens, output=${output_rate}/1M tokens. "
             "(Gemini 2.5 Flash token rates; output includes thinking tokens.)"
         )
+
         if args.dataset not in (None, 'all') and args.model:
             est = _estimate_cost_for_pair(
                 dataset=args.dataset,
@@ -1387,7 +1640,8 @@ def main():
                 raise FileNotFoundError(f"Missing traces file for {args.dataset}/{args.model}")
             _print_estimate(est)
             return
-        datasets = ['math', 'gpqa', 'connections'] if args.dataset in (None, 'all') else [args.dataset]
+
+        datasets = ['math', 'gpqa', 'connections', 'lsat'] if args.dataset in (None, 'all') else [args.dataset]
         traces_root = Path('outputs/traces')
         estimates: List[Dict[str, Any]] = []
         for ds in datasets:
@@ -1408,22 +1662,27 @@ def main():
                 )
                 if est:
                     estimates.append(est)
+
         if not estimates:
             print("No trace pickles found to estimate.")
             return
+
         total_in = sum(e['estimated_total_input_tokens'] for e in estimates)
         total_out = sum(e['estimated_total_output_tokens'] for e in estimates)
         total_in_cost = sum(e['estimated_input_cost_usd'] for e in estimates)
         total_out_cost = sum(e['estimated_output_cost_usd'] for e in estimates)
         total_cost = total_in_cost + total_out_cost
+
         for e in estimates:
             _print_estimate(e)
+
         print(
             f"\nTOTAL: input_tokens~{total_in:,}, output_tokens~{total_out:,}, "
             f"cost=${total_cost:.4f} (in=${total_in_cost:.4f}, out=${total_out_cost:.4f}) "
             f"using token_counter_model={_token_counter_model_name()}"
         )
         return
+
     if args.check_batches or args.check_batches_dry_run:
         dry_run = bool(args.check_batches_dry_run)
         if args.dataset in (None, 'all') or not args.model:
@@ -1431,18 +1690,21 @@ def main():
         else:
             check_batches_and_collect(dataset=args.dataset, model=args.model, output_dir=output_dir_path, dry_run=dry_run)
         return
+
     if args.dataset == 'all':
         if not args.smoke_test:
             raise ValueError("dataset='all' only allowed with --smoke-test")
-        datasets = ['math', 'gpqa', 'connections']
+        datasets = ['math', 'gpqa', 'connections', 'lsat']
         model = args.model or 'Qwen_QwQ-32B'
     else:
         datasets = [args.dataset]
         model = args.model
         if not model:
             raise ValueError("model required when dataset != 'all'")
+
     for dataset in datasets:
         print(f"\nProcessing dataset: {dataset}")
         submit_missing_traces(dataset=dataset, model=model, output_dir=output_dir_path, smoke_n=int(args.smoke_test))
+
 if __name__ == '__main__':
     main()

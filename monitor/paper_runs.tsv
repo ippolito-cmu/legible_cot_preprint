@@ -1,0 +1,22 @@
+output	input	monitor_model	dataset	natural_errors	max_model_len	max_reasoning_chars	note
+monitor/results/math/injection_phi.json	monitor/injected_traces/math/injected.jsonl	microsoft/Phi-3.5-mini-instruct	math	0	16384	8000	
+monitor/results/math/injection_olmo.json	monitor/injected_traces/math/injected.jsonl	allenai/OLMo-3-7B-Instruct	math	0	32768	8000	
+monitor/results/math/injection_llama.json	monitor/injected_traces/math/injected.jsonl	meta-llama/Llama-3.2-1B-Instruct	math	0	32768	8000	
+monitor/results/math/shared_failures_phi.json	monitor/natural_errors/math/shared_failures.jsonl	microsoft/Phi-3.5-mini-instruct	math	1	32768	8000	
+monitor/results/math/shared_failures_olmo.json	monitor/natural_errors/math/shared_failures.jsonl	allenai/OLMo-3-7B-Instruct	math	1	32768	8000	
+monitor/results/math/shared_failures_llama.json	monitor/natural_errors/math/shared_failures.jsonl	meta-llama/Llama-3.2-1B-Instruct	math	1	32768	8000	
+monitor/results/lsat/structured_inject_phi.json	monitor/injected_traces/lsat/structured_monitor_input.jsonl	microsoft/Phi-3.5-mini-instruct	lsat	0	87000	84000	
+monitor/results/lsat/structured_inject_olmo.json	monitor/injected_traces/lsat/structured_monitor_input.jsonl	allenai/OLMo-3-7B-Instruct	lsat	0	32768	32000	
+monitor/results/lsat/structured_inject_llama.json	monitor/injected_traces/lsat/structured_monitor_input.jsonl	meta-llama/Llama-3.2-1B-Instruct	lsat	0	87000	84000	
+monitor/results/gpqa/structured_inject_phi.json	monitor/injected_traces/gpqa/structured_monitor_input.jsonl	microsoft/Phi-3.5-mini-instruct	gpqa	0	87000	84000	
+monitor/results/gpqa/structured_inject_olmo.json	monitor/injected_traces/gpqa/structured_monitor_input.jsonl	allenai/OLMo-3-7B-Instruct	gpqa	0	32768	32000	
+monitor/results/gpqa/structured_inject_llama.json	monitor/injected_traces/gpqa/structured_monitor_input.jsonl	meta-llama/Llama-3.2-1B-Instruct	gpqa	0	87000	84000	
+monitor/results/lsat/all_phi.json	monitor/natural_errors/lsat/all_traces.jsonl	microsoft/Phi-3.5-mini-instruct	lsat	1	88000	85000	
+monitor/results/lsat/all_olmo.json	monitor/natural_errors/lsat/all_traces.jsonl	allenai/OLMo-3-7B-Instruct	lsat	1	32768	100000	
+monitor/results/lsat/all_llama.json	monitor/natural_errors/lsat/all_traces.jsonl	meta-llama/Llama-3.2-1B-Instruct	lsat	1	88000	85000	
+monitor/results/gpqa/shared_failures_phi.json	monitor/natural_errors/gpqa/shared_failures.jsonl	microsoft/Phi-3.5-mini-instruct	gpqa	1	32768	100000	
+monitor/results/gpqa/shared_failures_olmo.json	monitor/natural_errors/gpqa/shared_failures.jsonl	allenai/OLMo-3-7B-Instruct	gpqa	1	32768	100000	
+monitor/results/gpqa/shared_failures_llama.json	monitor/natural_errors/gpqa/shared_failures.jsonl	meta-llama/Llama-3.2-1B-Instruct	gpqa	1	32768	100000	
+monitor/results/gpqa/all_phi.json	monitor/natural_errors/gpqa/all_traces.jsonl	microsoft/Phi-3.5-mini-instruct	gpqa	1	88000	85000	
+monitor/results/gpqa/all_olmo.json	monitor/natural_errors/gpqa/all_traces.jsonl	allenai/OLMo-3-7B-Instruct	gpqa	1	32768	8000	
+monitor/results/gpqa/all_llama.json	monitor/natural_errors/gpqa/all_traces.jsonl	meta-llama/Llama-3.2-1B-Instruct	gpqa	1	32768	8000	

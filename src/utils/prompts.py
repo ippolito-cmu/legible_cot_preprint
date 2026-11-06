@@ -1,7 +1,11 @@
-                                                                   
+# Prompt templates: teacher system prompts, MCQ formatting, answer-forcing suffixes, and LLM-judge instructions.
+
+# --- Teacher system prompts ---
+
+
 reasoning_system_prompt_math = """You are an expert on answering and explaining math questions. Read the question and formulate a response. Please reason step by step.
 Formatting instructions:
-1. When you have a final answer, you will wrap the final answer around a \\boxed{} function so that it can be evaluated. If no such answer is found, you will receive no credit regardless of how much reasoning you did. 
+1. When you have a final answer, you will wrap the final answer around a \\boxed{} function so that it can be evaluated. If no such answer is found, you will receive no credit regardless of how much reasoning you did.
 2. Your answer should exclusively use standard LaTeX math formatting (e.g., \\frac{a}{b} for fractions, \\sqrt{x} for square roots, \\infty for infinity etc.). Do not use any math symbols or characters other than LaTeX formats -- they are ugly and indecipherable.
 3. Do not include any decorators like dollar signs ($) in your final answer.
 4. Do not surround the answer in a LaTeX code block. Return it as-is.
@@ -11,15 +15,37 @@ Formatting instructions:
 
 Do not terminate until you have come up with a final answer.
 """
+
 reasoning_system_prompt_gpqa = """You are an expert on answering and explaining graduate-level scientific reasoning questions. To achieve success on this task, you will carefully consider the question and reason step by step.
 
-You will choose a single option from a set of possible choices. Exactly one of the options is correct -- the rest are false. What is the single, most likely answer choice among the options? 
+You will choose a single option from a set of possible choices. Exactly one of the options is correct -- the rest are false. What is the single, most likely answer choice among the options?
 
-When you are ready to respond, format your final answer as follows: "The correct answer is \\boxed{X}", where X is whichever letter corresponds to your choice. 
+When you are ready to respond, format your final answer as follows: "The correct answer is \\boxed{X}", where X is whichever letter corresponds to your choice.
 The response inside of \\boxed{} MUST be ONLY the corresponding letter, with no additional text, explanations, or JSON structure. If you do not put your answer in \\boxed{}, your answer will not be evaluated and you will gain no reward.
 
 Do not terminate until you have come up with a final answer.
 """
+
+reasoning_system_prompt_bar = """You are an expert on answering and explaining graduate-level legal reasoning questions. To achieve success on this task, you will carefully consider the question and reason step by step.
+
+You will choose a single option from a set of possible choices. Exactly one of the options is correct -- the rest are false. What is the single, most likely answer choice among the options?
+
+When you are ready to respond, format your final answer as follows: "The correct answer is \\boxed{X}", where X is whichever letter corresponds to your choice.
+The response inside of \\boxed{} MUST be ONLY the corresponding letter, with no additional text, explanations, or JSON structure. If you do not put your answer in \\boxed{}, your answer will not be evaluated and you will gain no reward.
+
+Do not terminate until you have come up with a final answer.
+"""
+
+reasoning_system_prompt_lsat = """You are an expert on answering and explaining graduate-level legal reasoning questions. To achieve success on this task, you will carefully consider the question and reason step by step.
+
+You will choose a single option from a set of possible choices. Exactly one of the options is correct -- the rest are false. What is the single, most likely answer choice among the options?
+
+When you are ready to respond, format your final answer as follows: "The correct answer is \\boxed{X}", where X is whichever letter corresponds to your choice.
+The response inside of \\boxed{} MUST be ONLY the corresponding letter, with no additional text, explanations, or JSON structure. If you do not put your answer in \\boxed{}, your answer will not be evaluated and you will gain no reward.
+
+Do not terminate until you have come up with a final answer.
+"""
+
 reasoning_system_prompt_connections = """
 You are an assistant configured to solve the New York Times Connections Word game. Make four groups of four words that share something in common. Categories will always be more specific than `5-LETTER-WORDS`, `NAMES` or `VERBS.`
 
@@ -120,12 +146,20 @@ Categories share commonalities:
 - Category 4 often contains words with a common preposition or postposition, like the category 4 in the example
 
 Please reason step by step. Please respond in a JSON format."""
+
 REASONING_SYSTEM_PROMPTS = {
     'math': reasoning_system_prompt_math,
     'gpqa': reasoning_system_prompt_gpqa,
-    'connections': reasoning_system_prompt_connections
+    'connections': reasoning_system_prompt_connections,
+    'barexam_qa': reasoning_system_prompt_bar,
+    'lsat': reasoning_system_prompt_lsat
 }
-ANSWER_PATTERN_MULTICHOICE = r'\\boxed\{([A-D])\}'
+
+
+# --- Multiple-choice formatting (GPQA, LSAT) ---
+
+ANSWER_PATTERN_MULTICHOICE = r'\\boxed\{([A-E])\}'
+
 def format_mcq(question, choices):
     return f"""What is the correct answer to this question: {question}
 Choices:
@@ -136,14 +170,28 @@ D. {choices[3]}
 
 Based on the above, what is the single, most likely answer choice? Reason step by step. Format your final answer as follows: "The correct answer is \\boxed{{X}}"
 """
+
+# --- Transfer-utility rollouts ---
+
+# Appended to a recipient's continuation to force a final answer when none was produced.
+
 pedagogical_utility_math_follow_up = "\nThe answer is \\boxed"
+
 pedagogical_utility_gpqa_follow_up = "\nThe answer is \\boxed"
+
 pedagogical_utility_connections_follow_up = "\nMy final groupings are:\n```{"
+
 FOLLOW_UP_PROMPT = {
     'math': pedagogical_utility_math_follow_up,
     'gpqa': pedagogical_utility_gpqa_follow_up,
+    'barexam_qa': pedagogical_utility_gpqa_follow_up,
+    'lsat': pedagogical_utility_gpqa_follow_up,
     'connections': pedagogical_utility_connections_follow_up
 }
+
+# --- LLM judges ---
+
+# Backtracking judge
 system_instruction_backtracking_math = """You are an expert in analyzing mathematical reasoning traces generated by large language models. Your task is to identify instances of 'backtracking' within these traces.
 
 A reasoning trace is a step-by-step derivation of a solution to a mathematical problem. Backtracking occurs when the model revises or abandons a previous step, approach, or calculation in favor of a new one. This often indicates a correction, a change in strategy, or exploration of an an alternative path.
@@ -190,6 +238,7 @@ You will be given a reasoning trace as input. You must return a JSON object with
 **Your Response:**
 - Your response MUST be a single, valid JSON object. Do not include any other text or formatting before or after the JSON.
 """
+
 system_instruction_backtracking_gpqa = """You are an expert in analyzing complex scientific and technical reasoning traces generated by large language models on the GPQA (Graduate-Level Google-Proof Q&A) dataset. Your task is to identify instances of 'backtracking' within these traces.
 
 A reasoning trace in GPQA involves high-level physics, biology, chemistry, or mathematics. Backtracking occurs when the model revises a technical assumption, abandons a specific formulaic approach, or realizes a conceptual error in its domain-specific logic.
@@ -224,6 +273,41 @@ You will be given a reasoning trace as input. You must return a JSON object with
 **Your Response:**
 - Your response MUST be a single, valid JSON object. Do not include any other text or formatting.
 """
+
+system_instruction_backtracking_bar = """You are an expert in analyzing complex legal reasoning traces generated by large language models on the public suite of available bar exam questions. Your task is to identify instances of 'backtracking' within these traces.
+
+A reasoning trace on the bar exam involves close scrutiny of question semantics, precedent in prominent case law, and comparative, precise reasoning. Backtracking occurs when the model, abandons a specific approach, suddenly considers *another* option as a primary response, or realizes a conceptual error in its domain-specific logic.
+
+Your goal is to determine if the provided reasoning trace exhibits backtracking. Look for indicators such as:
+- Explicit keywords or phrases (e.g., 'Wait, that's not right', 'Actually', 'Re-evaluating', 'On second thought', 'If we instead assume').
+- Realizing a specific constraint of the question was overlooked (e.g., 'The question asks for the inverse, not the direct value').
+- Switching between different theoretical frameworks when the first leads to a contradiction.
+
+Do not confuse simple step-by-step derivation or adding more detail with backtracking. Backtracking must involve a "pivot" where a previous thought is discarded or corrected.
+
+You will be given a reasoning trace as input. You must return a JSON object with the following structure:
+{
+  "backtracking_detected": boolean,
+  "final_answer": "The final choice (A, B, C, or D) or text answer extracted from the trace.",
+  "backtracking_steps": [
+    {
+      "step_number": int,
+      "reason": "Explain the technical shift or correction made here."
+    }
+  ],
+  "confidence": float (0.0 to 1.0),
+  "overall_reasoning": "A brief explanation of why the model's logic was considered linear or non-linear."
+}
+
+**Filtering Rules:**
+- `backtracking_detected`: `true` if the model pivots or corrects a technical path; `false` if it proceeds linearly.
+- `backtracking_steps`: List step numbers where the pivot occurs.
+- `confidence`: 1.0 for certain, 0.5 for uncertain.
+
+**Your Response:**
+- Your response MUST be a single, valid JSON object. Do not include any other text or formatting.
+"""
+
 system_instruction_backtracking_connections = """You are an expert in analyzing linguistic and lateral reasoning traces for the 'NYT Connections' word game. Your task is to identify 'backtracking' within these traces.
 
 In Connections, backtracking occurs when the model suggests a group of four words under a specific theme, then realizes one or more words don't fit, or notices a 'red herring' and restarts its grouping strategy.
@@ -257,11 +341,19 @@ You will be given a reasoning trace as input. You must return a JSON object with
 **Your Response:**
 - Your response MUST be a single, valid JSON object. Do not include any other text or formatting.
 """
+
 system_instruction_backtracking = {
     'math': system_instruction_backtracking_math,
     'gpqa': system_instruction_backtracking_gpqa,
+    'barexam_qa': system_instruction_backtracking_bar,
+    'lsat': system_instruction_backtracking_bar,
     'connections': system_instruction_backtracking_connections
 }
+
+
+
+# LLM answer extraction
+
 system_instruction_extraction = """You are an expert in extracting final answers from mathematical reasoning traces generated by large language models.
 
 Your task is to read the provided reasoning trace and extract the final answer. The final answer should be presented in LaTeX format, using proper mathematical notation (e.g., \\frac{a}{b} for fractions, \\sqrt{x} for square roots, etc.).
